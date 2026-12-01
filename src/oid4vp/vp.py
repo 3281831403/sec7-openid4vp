@@ -14,7 +14,7 @@ import json
 import re
 
 _B64URL = re.compile(r"[A-Za-z0-9_-]+")
-_SCHEME = re.compile(r"[a-z0-9_]+")
+_DID_METHOD = re.compile(r"[a-z0-9_-]+")
 _PATH = re.compile(r"^\$\.verifiableCredential\[(\d+)\]$")
 
 _CLIENT_SCHEMES = (
@@ -23,7 +23,8 @@ _CLIENT_SCHEMES = (
     "decentralized_identifier:",
     "verifier_attestation:",
 )
-_RESPONSE_MODES = ("direct_post", "direct_post.jwt", "fragment", "query")
+_RESPONSE_MODES = ("direct_post", "direct_post.jwt", "fragment")
+_FILTER_TYPES = ("array", "string", "number", "boolean", "object")
 _FORMAT = "jwt_vc_json"
 
 STAGES = ("definition", "shape", "submission", "credential", "descriptor", "binding", "emit")
@@ -89,9 +90,9 @@ def _json_object(raw, label):
 def _https_url(value):
     if not isinstance(value, str):
         return False
-    if not value.startswith(("https://", "http://")):
+    if not value.startswith("https://"):
         return False
-    rest = value.split("://", 1)[1]
+    rest = value[len("https://") :]
     if not rest or rest.startswith("/"):
         return False
     if "#" in value or any(ch.isspace() for ch in value):
@@ -121,16 +122,21 @@ def resolve_client_id(client_id, metadata=None):
                 raise _bad("client-id", "x509 hash must be a sha-256 digest")
             return {"scheme": "x509_hash", "value": value}
         if prefix == "decentralized_identifier:":
-            if not value.startswith("did:") or value.count(":") < 2:
+            # A did needs a non empty method segment and a method specific id.
+            if not value.startswith("did:"):
+                raise _bad("client-id", "decentralized identifier must be a did")
+            method, _, method_id = value[len("did:") :].partition(":")
+            if not _DID_METHOD.fullmatch(method) or not method_id:
                 raise _bad("client-id", "decentralized identifier must be a did")
             return {"scheme": "decentralized_identifier", "value": value}
-        if len(value.split(".")) != 3:
+        # A verifier attestation is a three segment compact jwt with no gaps.
+        segments = value.split(".")
+        if len(segments) != 3 or any(not segment for segment in segments):
             raise _bad("client-id", "verifier attestation must be a jwt")
+        for segment in segments:
+            b64url_decode(segment, "verifier attestation segment")
         return {"scheme": "verifier_attestation", "value": value}
-    scheme = client_id.split(":", 1)[0]
-    known_url = client_id.startswith(("https://", "http://"))
-    if not known_url and _SCHEME.fullmatch(scheme) and ":" in client_id:
-        return {"scheme": scheme, "value": client_id.split(":", 1)[1]}
+    # Unknown prefixes are rejected; a bare https url is a pre-registered client.
     if not _https_url(client_id):
         raise _bad("client-id", "client id must be an https url")
     return {"scheme": "https", "value": client_id}
@@ -163,9 +169,40 @@ def _read_path(document, path):
     return cursor
 
 
-def _check_filter(value, spec):
+def _json_equal(left, right):
+    """Strict JSON equality: a boolean never compares equal to a number."""
+    if isinstance(left, bool) or isinstance(right, bool):
+        return isinstance(left, bool) and isinstance(right, bool) and left == right
+    if isinstance(left, (int, float)) and isinstance(right, (int, float)):
+        return left == right
+    if type(left) is not type(right):
+        return False
+    return left == right
+
+
+def _check_filter_spec(spec):
+    """Validate a constraint filter while the definition is normalised."""
     if not isinstance(spec, dict):
         raise _bad("definition", "field filter must be an object")
+    wanted = spec.get("type")
+    if wanted is not None and wanted not in _FILTER_TYPES:
+        raise _bad("definition", "unsupported filter type")
+    if "enum" in spec and not isinstance(spec["enum"], list):
+        raise _bad("definition", "field enum must be an array")
+    if "pattern" in spec:
+        if not isinstance(spec["pattern"], str):
+            raise _bad("definition", "field pattern must be text")
+        try:
+            re.compile(spec["pattern"])
+        except re.error as exc:
+            raise _bad("definition", "field pattern is not a regex") from exc
+    if "minimum" in spec and (
+        isinstance(spec["minimum"], bool) or not isinstance(spec["minimum"], (int, float))
+    ):
+        raise _bad("definition", "field minimum must be a number")
+
+
+def _check_filter(value, spec):
     wanted = spec.get("type")
     if wanted is not None:
         if wanted == "array":
@@ -175,7 +212,8 @@ def _check_filter(value, spec):
             if not isinstance(value, str):
                 return False
         elif wanted == "number":
-            if not isinstance(value, (int, float)):
+            # bool is a subclass of int but must never count as a number.
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
                 return False
         elif wanted == "boolean":
             if not isinstance(value, bool):
@@ -183,20 +221,16 @@ def _check_filter(value, spec):
         elif wanted == "object":
             if not isinstance(value, dict):
                 return False
-        else:
-            raise _bad("definition", "unsupported filter type")
-    if "const" in spec and value != spec["const"]:
+    if "const" in spec and not _json_equal(value, spec["const"]):
         return False
-    if "enum" in spec and value not in spec["enum"]:
+    if "enum" in spec and not any(_json_equal(value, option) for option in spec["enum"]):
         return False
     if "pattern" in spec:
         if not isinstance(value, str):
             return False
-        try:
-            if re.search(spec["pattern"], value) is None:
-                return False
-        except re.error as exc:
-            raise _bad("definition", "field pattern is not a regex") from exc
+        # The pattern has to cover the whole value, not just a substring.
+        if re.fullmatch(spec["pattern"], value) is None:
+            return False
     if "minimum" in spec:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             return False
@@ -220,6 +254,8 @@ def flatten_descriptors(definition):
         ident = item.get("id")
         if not isinstance(ident, str) or not ident:
             raise _bad("definition", "input descriptor needs an id")
+        if ident in seen:
+            raise _bad("definition", "input descriptor ids must be unique")
         seen.add(ident)
         constraints = item.get("constraints")
         fields = constraints.get("fields") if isinstance(constraints, dict) else None
@@ -230,13 +266,12 @@ def flatten_descriptors(definition):
             if not isinstance(field, dict):
                 raise _bad("definition", "constraint field must be an object")
             paths = field.get("path")
-            if not isinstance(paths, list) or not paths:
+            if not isinstance(paths, list) or len(paths) != 1:
                 raise _bad("definition", "constraint field needs exactly one path")
-            if not isinstance(paths[0], str):
+            if not isinstance(paths[0], str) or not paths[0]:
                 raise _bad("definition", "constraint path must be text")
             spec = field.get("filter")
-            if not isinstance(spec, dict):
-                raise _bad("definition", "constraint field needs a filter")
+            _check_filter_spec(spec)
             normalised.append({"path": paths[0], "filter": spec})
         out.append(
             {
@@ -256,7 +291,8 @@ def parse_request(request):
     if len(segments) != 3:
         raise _bad("request", "request object must be a compact jwt")
     header = _json_object(b64url_decode(segments[0], "request header"), "request header")
-    if not isinstance(header.get("alg"), str) or header["alg"] == "none":
+    alg = header.get("alg")
+    if not isinstance(alg, str) or not alg or alg == "none":
         raise _bad("request", "request object must be signed")
     if not segments[2]:
         raise _bad("request", "request object must carry a signature")
@@ -269,7 +305,7 @@ def _normalise_request(header, claims):
     if not isinstance(client_id, str) or not client_id:
         raise _bad("request", "request must carry a client id")
     nonce = claims.get("nonce")
-    if not isinstance(nonce, str):
+    if not isinstance(nonce, str) or not nonce:
         raise _bad("request", "request must carry a nonce")
     if claims.get("response_type") != "vp_token":
         raise _bad("request", "response type must be vp_token")
@@ -312,7 +348,8 @@ def _read_credential(jwt):
     if len(segments) != 3:
         raise _bad("credential", "credential must have three segments")
     header = _json_object(b64url_decode(segments[0], "credential header"), "credential header")
-    if not isinstance(header.get("alg"), str) or header["alg"] == "none":
+    alg = header.get("alg")
+    if not isinstance(alg, str) or not alg or alg == "none":
         raise _bad("credential", "credential must be signed")
     if not segments[2]:
         raise _bad("credential", "credential must carry a signature")
@@ -330,6 +367,7 @@ def check_submission(submission, descriptors, tokens, definition_id=None):
         raise _bad("submission", "submission must name its definition")
     known = {item["id"] for item in descriptors}
     seen = set()
+    used = []
     out = []
     for entry in mapping:
         if not isinstance(entry, dict):
@@ -352,14 +390,20 @@ def check_submission(submission, descriptors, tokens, definition_id=None):
             raise _bad("submission", "path addresses a missing credential group")
         if index >= len(group):
             raise _bad("submission", "path index is out of range")
+        token = group[index]
+        if token in used:
+            raise _bad("submission", "a credential cannot satisfy two descriptors")
+        used.append(token)
         out.append({"id": ident, "format": _FORMAT, "path": path, "index": index})
-    if not seen:
-        raise _bad("submission", "descriptor left unmapped")
+    if seen != known:
+        raise _bad("submission", "every descriptor must be mapped")
     return out
 
 
 def build_submission(definition, tokens):
     """Build the submission that maps every descriptor to its first credential."""
+    if not isinstance(definition, dict):
+        raise _bad("definition", "presentation definition must be an object")
     descriptors = flatten_descriptors(definition)
     if not isinstance(tokens, dict):
         raise ValueError("tokens must map descriptor ids to credential arrays")
@@ -370,7 +414,10 @@ def build_submission(definition, tokens):
         if not isinstance(group, list) or not group:
             raise ValueError(f"missing credential for descriptor {ident}")
         mapping.append({"id": ident, "format": _FORMAT, "path": "$.verifiableCredential[0]"})
-    return {"descriptor_map": mapping}
+    submission = {"descriptor_map": mapping}
+    if definition.get("id") is not None:
+        submission["definition_id"] = definition["id"]
+    return submission
 
 
 def _fail(stage, reason):
